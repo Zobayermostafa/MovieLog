@@ -95,11 +95,11 @@ let movies=[],tab='home',open=null,ready=false;
 const el=(tag,text,cls)=>{const e=document.createElement(tag);if(text!=null)e.textContent=text;if(cls)e.className=cls;return e};
 const btn=(text,fn,cls)=>{const b=el('button',text,cls);b.onclick=fn;return b};
 function local(){try{return JSON.parse(localStorage.getItem('movies'))||[]}catch(e){return[]}}
-let user=null,prefs={},pending={},gen=0,busy=false,syncError='',loadError='',timer;
+let user=null,prefs={},pending={},gen=0,busy=false,syncError='',loadError='',dirty={},timer;
 const read=(k,d)=>{try{return JSON.parse(localStorage.getItem(k))??d}catch(e){return d}};
 prefs=read('prefs',{});
 const sb=window.supabase&&!SUPABASE_KEY.startsWith('PASTE')?window.supabase.createClient(SUPABASE_URL,SUPABASE_KEY):null;
-function say(t,undo){const x=$('toast');x.textContent=t;if(undo)x.append(btn('Undo',()=>{x.textContent='';undo()}));clearTimeout(timer);timer=setTimeout(()=>x.textContent='',6000)}
+function say(t,undo){const x=$('toast');x.textContent=t;if(undo)x.append(btn('Undo',()=>{x.textContent='';undo()}));clearTimeout(timer);timer=setTimeout(()=>x.textContent='',undo?12000:6000)}
 const ok=r=>{if(r.error)throw r.error;return r.data};
 const norm=t=>String(t||'').trim().toLowerCase();
 const same=(a,b)=>norm(a.title)===norm(b.title)&&norm(a.year)===norm(b.year)&&(!a.director||!b.director||norm(a.director)===norm(b.director));
@@ -117,10 +117,17 @@ function local(){
  return good;
 }
 function store(){
- try{if(user)localStorage.setItem('acct:'+user.id,JSON.stringify({movies,pending,prefs}));else localStorage.setItem('movies',JSON.stringify(movies));return true}
- catch(e){syncError='This browser could not save. Export JSON now before closing.';return false}
+ try{if(user)localStorage.setItem('acct:'+user.id,JSON.stringify({movies,pending,prefs,dirty})),unsaved=false;else localStorage.setItem('movies',JSON.stringify(movies));unsaved=false;return true}
+ catch(e){unsaved=true;syncError='This browser could not save. Export JSON now before closing.';return false}
+}
+let unsaved=false;
+function pull(){
+ if(unsaved)return;
+ if(!user){if(localStorage.getItem('movies'))movies=local();return}
+ const c=read('acct:'+user.id,null);if(c){movies=c.movies;pending=c.pending;dirty=c.dirty||{};prefs=c.prefs}
 }
 function commit(list,removed=[]){
+ pull();
  for(const item of [...list,...removed.map(id=>({id,gone:true}))]){
   const old=movies.find(x=>x.id===item.id),base=pending[item.id]?pending[item.id].base:old?.updatedAt||0;
   const m=item.gone?null:{...item,updatedAt:Date.now()};
@@ -133,18 +140,22 @@ const save=(m,remove)=>remove?commit([],[m.id]):commit([m]);
 async function sync(){
  if(busy||!user)return;busy=true;const g=gen,uid=user.id;syncError='';
  try{
+  await pushPrefs();
   const ids=Object.keys(pending).filter(id=>!('remote' in pending[id]));
   for(let i=0;i<ids.length;i+=100){
    const part=ids.slice(i,i+100),ops=part.map(id=>pending[id]);
    const rows=ok(await sb.from('user_movies').select('data').in('id',part));if(g!==gen)break;
+   const clashes=[];
    const up=[],down=[],done=[];
    part.forEach((id,n)=>{const op=ops[n],r=rows.find(x=>x.data.id===id)?.data,rv=r?.updatedAt||0;
-    if(r?rv!==op.base&&rv!==op.m?.updatedAt:op.base&&op.m){op.remote=r||null;return}
+    if(r?rv!==op.base&&rv!==op.m?.updatedAt:op.base&&op.m){clashes.push([id,op,r||null]);return}
     if(op.m)up.push({user_id:uid,id,data:op.m});else down.push(id);done.push([id,op])});
    if(up.length)ok(await sb.from('user_movies').upsert(up));
    if(down.length)ok(await sb.from('user_movies').delete().in('id',down));
    if(g!==gen)break;
-   for(const[id,op]of done){if(pending[id]===op)delete pending[id];else if(pending[id])pending[id].base=op.m?.updatedAt||0}
+   pull();
+   for(const[id,op,r]of clashes)if(pending[id]&&pending[id].m?.updatedAt===op.m?.updatedAt)pending[id].remote=r;
+   for(const[id,op]of done){if(pending[id]&&pending[id].m?.updatedAt===op.m?.updatedAt)delete pending[id];else if(pending[id])pending[id].base=op.m?.updatedAt||0}
    store();
   }
  }catch(e){if(g===gen)syncError='Cloud sync failed: '+(e.message||'network error')+'. Your changes are kept on this device.'}
@@ -157,8 +168,8 @@ function renderSync(){
  else if(syncError)box.append(syncError+' ',btn('Retry',sync));
  else if(clash){const[id,o]=clash;
   box.append(`“${(o.m||o.remote).title}” also changed on another device. `,
-  btn('Keep this device’s version',()=>{o.base=o.remote?.updatedAt||0;if(!o.remote)o.base=0;delete o.remote;store();sync()}),
-  btn('Use cloud version',()=>{movies=movies.filter(x=>x.id!==id);if(o.remote)movies.push(o.remote);delete pending[id];store();render()}));
+  btn('Keep this device’s version',()=>{pull();const c=pending[id];if(c){c.base=o.remote?.updatedAt||0;delete c.remote;store();sync()}}),
+  btn('Use cloud version',e=>{const t=e.target;if(!t.dataset.sure){t.dataset.sure=1;t.textContent='Tap again to discard this device’s edit';return}pull();movies=movies.filter(x=>x.id!==id);if(o.remote)movies.push(o.remote);delete pending[id];store();render()}));
  }else if(n)box.append(`Saving ${n} change${n>1?'s':''}…`);
 }
 const languages=()=>[...new Set(['English','Hindi','Bangla',...movies.map(m=>m.language).filter(Boolean)])].sort();
@@ -175,9 +186,17 @@ const field=(label,node)=>{const l=el('label',label);node.style.cssText='display
 const input=(type,value)=>{const i=el('input');i.type=type;i.value=value||'';return i};
 const choose=(pairs,value)=>{const s=el('select');pairs.forEach(([v,t])=>s.add(new Option(t,v)));s.value=value||pairs[0][0];return s};
 const run=fn=>async()=>{try{await fn()}catch(e){say(e.message||'Something went wrong.')}};
-async function savePrefs(){
- if(!user){localStorage.setItem('prefs',JSON.stringify(prefs));return}
- store();ok(await sb.from('profiles').upsert({id:user.id,prefs}));
+async function pushPrefs(){
+ if(!user||!ready||loadError||!Object.keys(dirty).length)return false;
+ const sent=dirty,uid=user.id;ok(await sb.from('profiles').upsert({id:uid,prefs}));
+ if(user?.id===uid&&dirty===sent){dirty={};store()}
+ return true;
+}
+async function savePrefs(changes){
+ if(!user){localStorage.setItem('prefs',JSON.stringify(prefs));return 'Settings saved on this device.'}
+ dirty={...dirty,...changes};store();
+ try{if(await pushPrefs()){syncError='';renderSync();return 'Settings saved to your account.'}}catch(e){syncError='Settings are kept on this device but not synced: '+(e.message||'network error')+'.';renderSync()}
+ return 'Saved on this device only. Not synced to your account yet.';
 }
 function settings(v){
  const name=input('text',prefs.name),theme=choose([['','System'],['light','Light'],['dark','Dark']],prefs.theme),
@@ -187,20 +206,22 @@ function settings(v){
  v.append(field('Display name',name),field('Theme',theme),field('Opening tab',start),field('Sort movies by',sort),field('Preferred language',lang),
  btn('Save settings',run(async()=>{
   prefs={name:name.value.trim(),theme:theme.value,tab:start.value,sort:sort.value,language:lang.value};
-  await savePrefs();applyPrefs();tab='set';render();say('Settings saved.');
+  const result=await savePrefs(prefs);applyPrefs();tab='set';render();say(result);
  }),'go'));
  if(!user){v.append(btn('Log in or sign up',()=>showAuth('login'),'go'));return}
  const pw=input('password'),row=el('div',null,'row');
  v.append(el('p','Signed in as '+user.email),field('New password',pw));
  const del=btn('Delete account',run(async()=>{
   if(!del.dataset.sure){del.dataset.sure=1;del.textContent='Tap again to delete for good';return}
-  ok(await sb.rpc('delete_me'));await sb.auth.signOut({scope:'local'});try{localStorage.removeItem('acct:'+user.id)}catch(e){}pending={};say('Account deleted.');
+  const uid=user.id;ok(await sb.rpc('delete_me'));pending={};dirty={};try{localStorage.removeItem('acct:'+uid)}catch(e){}await sb.auth.signOut({scope:'local'});say('Account deleted.');
  }));
  const copy=btn('Copy guest films to this account',()=>{
   if(!copy.dataset.sure){copy.dataset.sure=1;copy.textContent='Tap again to copy';return}
-  const add=local().filter(m=>!movies.some(x=>x.id===m.id||same(x,m)));commit(add);say(add.length+' films copied.')});
+  const add=local().filter(m=>!movies.some(x=>x.id===m.id||same(x,m)));const skipped=local().length-add.length;commit(add);say(`${add.length} films copied. ${skipped} already in this account were left unchanged.`)});
  v.append(copy);
- row.append(btn('Change password',run(async()=>{ok(await sb.auth.updateUser({password:pw.value}));pw.value='';say('Password changed.')})),btn('Log out',run(async()=>ok(await sb.auth.signOut()))),del);
+ row.append(btn('Change password',run(async()=>{ok(await sb.auth.updateUser({password:pw.value}));pw.value='';say('Password changed.')})),btn('Log out',e=>{const t=e.target;pull();const n=Object.keys(pending).length+(Object.keys(dirty).length?1:0);
+  if(n&&!t.dataset.sure){t.dataset.sure=1;t.textContent='Log out anyway';t.after(el('p',`${n} change(s) not synced. They stay in this browser and upload when you log in here again.`));return}
+  run(async()=>ok(await sb.auth.signOut()))()}),del);
  v.append(row);
 }
 const MODES={login:['Welcome back','Log in to your Movie Log.','Log in'],signup:['Create your account','Save your watchlist and ratings.','Create account'],forgot:['Reset your password','We will email you a reset link.','Send reset link'],reset:['Choose a new password','Use at least 8 characters.','Update password']};
@@ -217,7 +238,7 @@ function showAuth(mode){
  if(fields.pw){const show=btn('Show password',()=>{const hide=fields.pw.type==='password';for(const i of [fields.pw,fields.pw2])if(i)i.type=hide?'text':'password';show.textContent=hide?'Hide password':'Show password'},'link');show.type='button';show.style.justifySelf='end';f.append(show)}
  const go=el('button',action,'go');f.append(go,msg);
  if(mode==='login')f.append(link('Forgot password?','forgot'),link('New here? Create an account','signup'));
- else if(mode!=='reset')f.append(link('Back to log in','login'));
+ else f.append(link('Back to log in','login'));
  if(mode!=='reset'){const g=btn('Continue as guest',()=>{try{sessionStorage.setItem('guest','1')}catch(e){}hideAuth()});g.type='button';f.append(g)}
  const tell=(t,bad)=>{msg.textContent=t;msg.className=bad?'bad':''};
  f.onsubmit=async e=>{
@@ -239,7 +260,7 @@ function showAuth(mode){
 function resetUI(){for(const id of ['q','t','y','g','al','gf','lf'])$(id).value='';$('rf').value='0';$('found').textContent='';for(const id of ['sheet','addbox'])$(id).close();$('toast').textContent=''}
 async function signedIn(u){
  const g=++gen;resetUI();user=u;busy=false;syncError=loadError='';
- const c=read('acct:'+u.id,null);movies=c?.movies||[];pending=c?.pending||{};prefs=c?.prefs||{};ready=false;render();
+ const c=read('acct:'+u.id,null);movies=c?.movies||[];pending=c?.pending||{};prefs=c?.prefs||{};dirty=c?.dirty||{};ready=false;render();
  try{
   const p=ok(await sb.from('profiles').select().eq('id',u.id).maybeSingle());
   let rows=[];
@@ -247,13 +268,13 @@ async function signedIn(u){
   if(g!==gen)return;
   movies=rows.map(clean).filter(Boolean).filter(m=>!(m.id in pending));
   for(const o of Object.values(pending))if(o.m)movies.push(o.m);
-  prefs=p?.prefs||prefs;
+  prefs={...(p?.prefs||prefs),...dirty};
  }catch(e){if(g!==gen)return;loadError='Could not load your cloud data: '+(e.message||'network error')+(c?'. Showing the copy on this device.':'.')}
  prefs.name=prefs.name||u.user_metadata?.name;ready=!loadError||!!c;applyPrefs();store();render();sync();
 }
 function signedOut(){
- gen++;if(user&&!Object.keys(pending).length)try{localStorage.removeItem('acct:'+user.id)}catch(e){}
- user=null;pending={};busy=false;syncError=loadError='';prefs=read('prefs',{});resetUI();movies=local();ready=true;applyPrefs();render();
+ gen++;if(user&&!Object.keys(pending).length&&!Object.keys(dirty).length)try{localStorage.removeItem('acct:'+user.id)}catch(e){}
+ user=null;pending={};dirty={};busy=false;syncError=loadError='';prefs=read('prefs',{});resetUI();movies=local();ready=true;applyPrefs();render();
 }
 let list=false;
 function art(m){const a=el('span',m.title,'art');if(m.poster){const i=el('img');i.loading='lazy';i.alt='';i.src=m.poster;i.onerror=()=>i.remove();a.append(i)}return a}
@@ -271,11 +292,17 @@ function openSheet(id){
  const title=input('text',m.title),year=input('text',m.year),genre=input('text',m.genre),lang=choose([['','Unknown'],...languages().map(x=>[x,x])],m.language),
  score=choose([['0','Not watched yet'],...[10,9,8,7,6,5,4,3,2,1].map(n=>[String(n),n+'/10'])],String(m.rating||0)),note=el('textarea');note.rows=4;note.value=m.note||'';
  const edit=el('details');edit.append(el('summary','Edit movie information'),field('Title',title),field('Year',year),field('Genre',genre),field('Language',lang));
- const del=btn('Delete',()=>{if(!del.dataset.sure){del.dataset.sure=1;del.textContent='Tap again to delete';return}d.close();save(m,true);say('Movie deleted.')});
+ const was={title:title.value,year:year.value,genre:genre.value,language:lang.value,rating:score.value,note:note.value};
+ const del=btn('Delete',()=>{pull();if(!del.dataset.sure){del.dataset.sure=1;del.textContent='Tap again to delete';return}d.close();save(m,true);say('Movie deleted.')});
  const row=el('div',null,'row');
- row.append(btn('Save',()=>{const n={...(movies.find(x=>x.id===id)||m),title:title.value.trim()||m.title,year:year.value.trim(),genre:genre.value.trim(),language:lang.value,rating:+score.value,note:note.value.trim()};
+ row.append(btn('Save',e=>{pull();const now=movies.find(x=>x.id===id),button=e.target;
+  if(!now){d.close();render();say('This film was deleted elsewhere, so your edit was not saved.');return}
+  const form={title:title.value,year:year.value,genre:genre.value,language:lang.value,rating:score.value,note:note.value};
+  const changed=Object.keys(form).filter(k=>form[k]!==was[k]),clash=changed.filter(k=>String(now[k]??'')!==was[k]&&String(now[k]??'')!==form[k]);
+  if(clash.length&&!button.dataset.sure){button.dataset.sure=1;button.textContent='Save anyway';say(`Changed elsewhere since you opened it: ${clash.join(', ')}. Close to keep that version.`);return}
+  const n={...now};for(const k of changed)n[k]=k==='rating'?+form[k]:form[k].trim();n.title=n.title||now.title;
   if(movies.some(x=>x.id!==id&&same(x,n))){say('Another film already has that title and year.');edit.open=true;return}
-  d.close();if(save(n))say('Saved.')},'go'),del,btn('Close',()=>d.close()));
+  d.close();if(!changed.length)return;if(save(n))say(user?'Saved on this device. Syncing…':'Saved on this device.')},'go'),del,btn('Close',()=>d.close()));
  r.append(el('h2',m.title),el('small',[m.year,m.language,m.genre,m.director,m.minutes&&m.minutes+' min'].filter(Boolean).join(' · ')),el('p',m.overview||''),field('My rating',score),field('My notes',note),edit,row);
  box.append(art(m),r);d.replaceChildren(box);d.showModal();
 }
@@ -305,7 +332,7 @@ function render(){
    const row=el('div',null,'tier'),box=el('div'),ms=seen.filter(m=>m.rating>=min&&m.rating<top);
    box.append(...(ms.length?ms.map(card):[el('small','Drop a film here')]));
    const to={S:9,A:8,B:7,C:6,D:4}[name];
-   row.ondragover=e=>e.preventDefault();row.ondrop=e=>{e.preventDefault();const m=movies.find(x=>x.id===e.dataTransfer.getData('text'));if(!m||(m.rating>=min&&m.rating<(name==='S'?11:TIERS[TIERS.findIndex(t=>t[0]===name)-1][1])))return;save({...m,rating:to});say(`${m.title}: ${m.rating}/10 → ${to}/10`,()=>save({...movies.find(x=>x.id===m.id),rating:m.rating}))};
+   row.ondragover=e=>e.preventDefault();row.ondrop=e=>{e.preventDefault();pull();const m=movies.find(x=>x.id===e.dataTransfer.getData('text'));if(!m||(m.rating>=min&&m.rating<(name==='S'?11:TIERS[TIERS.findIndex(t=>t[0]===name)-1][1]))){if(m)say(`${m.title} is already in ${name}. Rating stays ${m.rating}/10.`);return}save({...m,rating:to});say(`Moved to ${name}: ${m.title}’s rating changed from ${m.rating} to ${to}.`,()=>{pull();const c=movies.find(x=>x.id===m.id);if(c?.rating===to)save({...c,rating:m.rating});else say('Not undone: the rating has changed since.')})};
    top=min;row.append(el('strong',name),box);v.append(row);
   }
   v.append(el('p','S is 9–10, A is 8, B is 7, C is 5–6, D is 1–4. Drag a poster to another tier, or select it to change the rating.'));
@@ -320,7 +347,7 @@ function render(){
   v.append(ms.length?grid(ms):el('p','Nothing here yet. Add a film or loosen your filters.'));
  }
 }
-function added(m){if(save(m))say('Film added.');$('addbox').close();openSheet(m.id)}
+function added(m){if(save(m))say(user?'Film added on this device. Syncing…':'Film added.');$('addbox').close();openSheet(m.id)}
 
 function add(){
  const title=$('t').value.trim();if(!title||!ready)return;
@@ -383,7 +410,7 @@ $('open').onclick=()=>$('addbox').showModal();
 $('shut').onclick=()=>$('addbox').close();
 $('so').onchange=$('rf').onchange=render;
 $('lv').onclick=()=>{list=!list;render()};
-$('th').onclick=()=>{const dark=prefs.theme?prefs.theme==='dark':matchMedia('(prefers-color-scheme: dark)').matches;prefs.theme=dark?'light':'dark';document.documentElement.dataset.theme=prefs.theme;savePrefs().catch(()=>say('Theme changed here, but not saved to your account.'))};
+$('th').onclick=()=>{const dark=prefs.theme?prefs.theme==='dark':matchMedia('(prefers-color-scheme: dark)').matches;prefs.theme=dark?'light':'dark';document.documentElement.dataset.theme=prefs.theme;savePrefs({theme:prefs.theme})};
 $('t').onkeydown=e=>{if(e.key==='Enter')find()};
 $('g').onkeydown=e=>{if(e.key==='Enter')add()};
 $('gf').onchange=render;
@@ -392,13 +419,13 @@ $('imp').onclick=()=>$('file').click();
 const exportJSON=()=>{const a=el('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(movies,null,2)],{type:'application/json'}));a.download='movies.json';a.click()};
 $('exp').onclick=exportJSON;
 function importList(list,restore){
- const changes=new Map();let added=0;
+ const changes=new Map(),ids=new Set(list.map(m=>m.id));let added=0;
  for(const m of list){
   const all=[...changes.values(),...movies];
-  const old=all.find(x=>x.id===m.id)||all.find(x=>same(x,m));
+  const old=all.find(x=>x.id===m.id)||(restore?movies.find(x=>!ids.has(x.id)&&same(x,m)):all.find(x=>same(x,m)));
   if(!old){changes.set(m.id,m);added++;continue}
   const n={...old};
-  for(const[k,v]of Object.entries(m))if(k!=='id'&&k!=='updatedAt'&&(restore||(v&&!n[k])))n[k]=v;
+  for(const[k,v]of Object.entries(m))if((!m.has||m.has.has(k))&&k!=='id'&&k!=='updatedAt'&&(restore||(v&&!n[k])))n[k]=v;
   if(JSON.stringify(n)!==JSON.stringify(old))changes.set(old.id,n);
  }
  if(commit([...changes.values()]))say(`Imported: ${added} added, ${changes.size-added} updated.`);
@@ -406,7 +433,7 @@ function importList(list,restore){
 $('file').onchange=async e=>{
  const file=e.target.files[0];e.target.value='';if(!file)return;
  let raw;try{raw=JSON.parse(await file.text())}catch(x){}
- const good=Array.isArray(raw)?raw.map(clean).filter(Boolean):[];
+ const good=Array.isArray(raw)?raw.map(r=>{const c=clean(r);if(c)Object.defineProperty(c,'has',{value:new Set(Object.keys(r).filter(k=>k!=='rating'||(r[k]!==null&&r[k]!==''&&Number.isFinite(+r[k]))))});return c}).filter(Boolean):[];
  if(!ready||!good.length){say('Nothing imported: the file has no valid films.');return}
  const d=$('sheet'),go=restore=>{d.close();if(restore)exportJSON();importList(good,restore)};
  d.replaceChildren(el('h2','Import backup'),el('p',`${good.length} valid films, ${raw.length-good.length} invalid skipped. Restore replaces matching films with the file’s values, after downloading your current data.`),
@@ -415,6 +442,10 @@ $('file').onchange=async e=>{
 };
 let typing;$('q').oninput=()=>{clearTimeout(typing);typing=setTimeout(render,150)};
 window.addEventListener('online',sync);
+window.addEventListener('storage',e=>{
+ if(!user&&e.key==='movies'){movies=local();render()}
+ else if(user&&e.key==='acct:'+user.id&&e.newValue){const c=read(e.key,null);if(c){movies=c.movies;pending=c.pending;dirty=c.dirty||{};prefs=c.prefs;render()}}
+});
 function useLocal(){movies=local();ready=true;render()}
 function auth(){
  let guest=false,recovering=false;try{guest=!!sessionStorage.getItem('guest')}catch(e){}
@@ -423,8 +454,8 @@ function auth(){
  sb.auth.onAuthStateChange((event,session)=>setTimeout(()=>{
   const u=session?.user;
   if(event==='PASSWORD_RECOVERY'){recovering=true;showAuth('reset')}
-  else if(u){if(!recovering)hideAuth();recovering=false}
-  else if(user){signedOut();showAuth('login')}
+  else if(u){if(!recovering)hideAuth()}
+  else if(user){recovering=false;signedOut();showAuth('login')}
   else if(event==='INITIAL_SESSION'&&!guest)showAuth('login');
   if(u&&u.id!==user?.id)signedIn(u);
  }));
